@@ -219,33 +219,12 @@ impl InferenceBackend for LocalOpenAiBackend {
             }
             pending.extend_from_slice(&chunk);
 
-            while let Some(line_end) = pending.iter().position(|byte| *byte == b'\n') {
-                let mut line: Vec<u8> = pending.drain(..=line_end).collect();
-                line.pop();
-                if line.last() == Some(&b'\r') {
-                    line.pop();
-                }
-                if line.is_empty() {
-                    if !event_data.is_empty() {
-                        finished =
-                            process_sse_data(&event_data, &mut generated, events.as_ref()).await?;
-                        event_data.clear();
-                        if finished {
-                            break;
-                        }
-                    }
-                    continue;
-                }
-
-                // SSE comments and fields other than data are intentionally ignored.
-                if let Some(data) = line.strip_prefix(b"data:") {
-                    if !event_data.is_empty() {
-                        event_data.push(b'\n');
-                    }
-                    event_data.extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
-                    if event_data.len() > MAX_RESPONSE_BYTES {
-                        return Err("local inference stream contained an oversized event".into());
-                    }
+            while let Some(line) = take_sse_line(&mut pending, false) {
+                finished =
+                    process_sse_line(&line, &mut event_data, &mut generated, events.as_ref())
+                        .await?;
+                if finished {
+                    break;
                 }
             }
 
@@ -258,21 +237,24 @@ impl InferenceBackend for LocalOpenAiBackend {
         }
 
         // Dispatch a final event even when the server closes without the
-        // optional blank line after its last data field.
+        // optional blank line after its last data field. A trailing CR is a
+        // complete line ending at EOF, not an incomplete CRLF prefix.
         if !finished {
-            if !pending.is_empty() {
-                let mut line = std::mem::take(&mut pending);
-                if line.last() == Some(&b'\r') {
-                    line.pop();
-                }
-                if let Some(data) = line.strip_prefix(b"data:") {
-                    if !event_data.is_empty() {
-                        event_data.push(b'\n');
-                    }
-                    event_data.extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
+            while let Some(line) = take_sse_line(&mut pending, true) {
+                finished =
+                    process_sse_line(&line, &mut event_data, &mut generated, events.as_ref())
+                        .await?;
+                if finished {
+                    break;
                 }
             }
-            if !event_data.is_empty() {
+            if !finished && !pending.is_empty() {
+                let line = std::mem::take(&mut pending);
+                finished =
+                    process_sse_line(&line, &mut event_data, &mut generated, events.as_ref())
+                        .await?;
+            }
+            if !finished && !event_data.is_empty() {
                 finished = process_sse_data(&event_data, &mut generated, events.as_ref()).await?;
             }
         }
@@ -286,6 +268,55 @@ impl InferenceBackend for LocalOpenAiBackend {
         }
         Ok(generated)
     }
+}
+
+/// Remove one complete SSE line from the pending byte buffer. CRLF is
+/// treated as one delimiter; a CR at the end of a non-final chunk is held
+/// until the next chunk determines whether it is CRLF or a CR-only delimiter.
+fn take_sse_line(pending: &mut Vec<u8>, final_chunk: bool) -> Option<Vec<u8>> {
+    let index = pending
+        .iter()
+        .position(|byte| matches!(byte, b'\r' | b'\n'))?;
+    let delimiter = pending[index];
+    if delimiter == b'\r' && index + 1 == pending.len() && !final_chunk {
+        return None;
+    }
+    let width = if delimiter == b'\r' && pending.get(index + 1) == Some(&b'\n') {
+        2
+    } else {
+        1
+    };
+    let line = pending[..index].to_vec();
+    pending.drain(..index + width);
+    Some(line)
+}
+
+async fn process_sse_line(
+    line: &[u8],
+    event_data: &mut Vec<u8>,
+    generated: &mut String,
+    events: Option<&mpsc::Sender<ChatStreamEvent>>,
+) -> Result<bool, String> {
+    if line.is_empty() {
+        if event_data.is_empty() {
+            return Ok(false);
+        }
+        let finished = process_sse_data(event_data, generated, events).await?;
+        event_data.clear();
+        return Ok(finished);
+    }
+
+    // SSE comments and fields other than data are intentionally ignored.
+    if let Some(data) = line.strip_prefix(b"data:") {
+        if !event_data.is_empty() {
+            event_data.push(b'\n');
+        }
+        event_data.extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
+        if event_data.len() > MAX_RESPONSE_BYTES {
+            return Err("local inference stream contained an oversized event".into());
+        }
+    }
+    Ok(false)
 }
 
 async fn process_sse_data(
@@ -482,6 +513,43 @@ mod tests {
 
         let response = backend.generate(&model, &context, None).await.unwrap();
         assert_eq!(response, "Hello over CRLF");
+    }
+
+    #[tokio::test]
+    async fn openai_backend_accepts_cr_only_sse_line_endings() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello over CR-only\"}}]}\r",
+            "\r",
+            "data: [DONE]\r",
+            "\r"
+        );
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let endpoint = serve_one_response(response).await;
+        let backend = LocalOpenAiBackend::with_timeout(&endpoint, Duration::from_secs(2)).unwrap();
+        let model = ModelRecord {
+            id: "test-model".into(),
+            name: "Test model".into(),
+            format: "gguf".into(),
+            relative_path: "test-model.gguf".into(),
+            size_bytes: 1,
+            sha256: None,
+            license: None,
+            created_at: String::new(),
+        };
+        let context = [Message {
+            id: "message-1".into(),
+            conversation_id: "conversation-1".into(),
+            sequence: 1,
+            role: "user".into(),
+            content: "Hello".into(),
+            created_at: String::new(),
+        }];
+
+        let response = backend.generate(&model, &context, None).await.unwrap();
+        assert_eq!(response, "Hello over CR-only");
     }
 
     #[tokio::test]
